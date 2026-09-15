@@ -4,7 +4,7 @@ import crypto from 'crypto';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import 'dotenv/config';
-import { completedTasks } from './schema';
+import { completedTasks, mergedPrs } from './schema';
 
 const app = express();
 const port = process.env.PORT || 3000;
@@ -54,6 +54,45 @@ app.post('/webhook/linear', async (req, res) => {
   }
 
   res.status(200).send('Webhook received');
+});
+
+app.post('/webhook/github', async (req, res) => {
+  const signature = req.headers['x-hub-signature-256'] as string;
+  const webhookSecret = process.env.GITHUB_WEBHOOK_SECRET as string;
+
+  if (!signature || !webhookSecret) {
+    return res.status(400).send('Missing signature or secret');
+  }
+
+  // GitHub prefixes the hash with 'sha256='
+  const hmac = crypto.createHmac('sha256', webhookSecret);
+  const digest = 'sha256=' + hmac.update(req.body).digest('hex');
+
+  if (signature !== digest) {
+    return res.status(401).send('Invalid signature');
+  }
+
+  const payload = JSON.parse(req.body.toString());
+
+  // We only care about Pull Requests that are closed AND merged
+  if (payload.action === 'closed' && payload.pull_request?.merged) {
+    try {
+      await db.insert(mergedPrs).values({
+        githubPrId: payload.pull_request.id,
+        title: payload.pull_request.title,
+        repository: payload.repository.name,
+        additions: payload.pull_request.additions,
+        deletions: payload.pull_request.deletions,
+        mergedAt: new Date(payload.pull_request.merged_at),
+      });
+      console.log(`Successfully logged PR: ${payload.pull_request.title}`);
+    } catch (error) {
+      console.error('Error inserting PR into database:', error);
+      return res.status(500).send('Internal Server Error');
+    }
+  }
+
+  res.status(200).send('GitHub Webhook received');
 });
 
 app.listen(port, () => {
