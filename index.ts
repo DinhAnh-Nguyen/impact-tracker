@@ -36,7 +36,7 @@ app.post('/webhook/linear', async (req, res) => {
   if (
     payload.action === 'update' && 
     payload.type === 'Issue' && 
-    payload.data.state.name === 'Done'
+    payload.data.state.name === 'Done' || payload.data.state.name === 'Merged to Main'
   ) {
     try {
       await db.insert(completedTasks).values({
