@@ -9,44 +9,45 @@ import { completedTasks, mergedPrs } from './schema';
 const app = express();
 const port = process.env.PORT || 3000;
 
-// Initialize Supabase connection via Drizzle
+// Postgres (e.g. Supabase) connection via Drizzle
 const client = postgres(process.env.DATABASE_URL as string);
 const db = drizzle(client);
 
-// Linear sends raw JSON, which we need to verify the signature
+// Keep the raw body: both providers sign the exact bytes they send
 app.use(express.raw({ type: 'application/json' }));
 
+// True when `received` is the HMAC-SHA256 of `body` under `secret`.
+// Compares in constant time so the check does not leak how much of a guess matched.
+function hasValidSignature(body: Buffer, received: unknown, secret: string | undefined, prefix = ''): boolean {
+  if (typeof received !== 'string' || !secret) return false;
+  const expected = Buffer.from(prefix + crypto.createHmac('sha256', secret).update(body).digest('hex'));
+  const actual = Buffer.from(received);
+  return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+}
+
 app.post('/webhook/linear', async (req, res) => {
-  const signature = req.headers['linear-signature'];
-  const webhookSecret = process.env.LINEAR_WEBHOOK_SECRET as string;
-
-  // Verify the webhook is authentically from Linear
-  const hash = crypto
-    .createHmac('sha256', webhookSecret)
-    .update(req.body)
-    .digest('hex');
-
-  if (hash !== signature) {
+  if (!hasValidSignature(req.body, req.headers['linear-signature'], process.env.LINEAR_WEBHOOK_SECRET)) {
     return res.status(401).send('Invalid signature');
   }
 
   const payload = JSON.parse(req.body.toString());
+  const state = payload.data?.state?.name;
 
   // We only care about issue updates where the status changes to 'Done'
-  if (
-    payload.action === 'update' && 
-    payload.type === 'Issue' && 
-    (payload.data.state.name === 'Done' || payload.data.state.name === 'Merged To Main')
-  ) {
+  if (payload.action === 'update' && payload.type === 'Issue' && (state === 'Done' || state === 'Merged To Main')) {
     try {
-      await db.insert(completedTasks).values({
-        linearIssueId: payload.data.id,
-        title: payload.data.title,
-        storyPoints: payload.data.estimate || 0,
-        completedAt: new Date(payload.data.updatedAt),
-      });
+      // A repeated delivery hits the unique key and is skipped, not an error
+      await db
+        .insert(completedTasks)
+        .values({
+          linearIssueId: payload.data.id,
+          title: payload.data.title,
+          storyPoints: payload.data.estimate || 0,
+          completedAt: new Date(payload.data.updatedAt),
+        })
+        .onConflictDoNothing();
 
-      console.log(`Successfully logged task: ${payload.data.title}`);
+      console.log(`Logged task: ${payload.data.title}`);
     } catch (error) {
       console.error('Error inserting into database:', error);
       return res.status(500).send('Internal Server Error');
@@ -57,18 +58,8 @@ app.post('/webhook/linear', async (req, res) => {
 });
 
 app.post('/webhook/github', async (req, res) => {
-  const signature = req.headers['x-hub-signature-256'] as string;
-  const webhookSecret = process.env.GITHUB_WEBHOOK_SECRET as string;
-
-  if (!signature || !webhookSecret) {
-    return res.status(400).send('Missing signature or secret');
-  }
-
   // GitHub prefixes the hash with 'sha256='
-  const hmac = crypto.createHmac('sha256', webhookSecret);
-  const digest = 'sha256=' + hmac.update(req.body).digest('hex');
-
-  if (signature !== digest) {
+  if (!hasValidSignature(req.body, req.headers['x-hub-signature-256'], process.env.GITHUB_WEBHOOK_SECRET, 'sha256=')) {
     return res.status(401).send('Invalid signature');
   }
 
@@ -77,15 +68,19 @@ app.post('/webhook/github', async (req, res) => {
   // We only care about Pull Requests that are closed AND merged
   if (payload.action === 'closed' && payload.pull_request?.merged) {
     try {
-      await db.insert(mergedPrs).values({
-        githubPrId: payload.pull_request.id,
-        title: payload.pull_request.title,
-        repository: payload.repository.name,
-        additions: payload.pull_request.additions,
-        deletions: payload.pull_request.deletions,
-        mergedAt: new Date(payload.pull_request.merged_at),
-      });
-      console.log(`Successfully logged PR: ${payload.pull_request.title}`);
+      await db
+        .insert(mergedPrs)
+        .values({
+          githubPrId: payload.pull_request.id,
+          title: payload.pull_request.title,
+          repository: payload.repository.name,
+          additions: payload.pull_request.additions,
+          deletions: payload.pull_request.deletions,
+          mergedAt: new Date(payload.pull_request.merged_at),
+        })
+        .onConflictDoNothing();
+
+      console.log(`Logged PR: ${payload.pull_request.title}`);
     } catch (error) {
       console.error('Error inserting PR into database:', error);
       return res.status(500).send('Internal Server Error');

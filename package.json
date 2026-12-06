@@ -1,13 +1,14 @@
 {
   "name": "impact-tracker",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "Webhook service that records Linear tickets and merged GitHub PRs in Postgres",
+  "main": "index.ts",
   "scripts": {
-    "start": "tsx index.ts"
+    "start": "tsx index.ts",
+    "typecheck": "tsc --noEmit"
   },
   "keywords": [],
-  "author": "",
+  "author": "Daniel Nguyen",
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
